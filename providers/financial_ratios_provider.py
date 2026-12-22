@@ -38,6 +38,22 @@ class FinancialRatiosProvider:
                         return float(value)
         return None
 
+    def _extract_ttm(self, tablo: list, kalem_name: str) -> Optional[float]:
+        """Sum of the four most recent quarterly values (trailing twelve months).
+
+        Falls back to the latest quarter x 4 when fewer than four quarters are
+        present, and None when the line is missing.
+        """
+        for row in tablo or []:
+            if row.get('Kalem') == kalem_name:
+                values = [row[k] for k in row.keys() if k != 'Kalem']
+                values = [float(v) for v in values[:4] if v is not None and not pd.isna(v)]
+                if len(values) == 4:
+                    return sum(values)
+                if values:
+                    return values[0] * 4
+        return None
+
     def _assess_roe(self, roe_percent: float, market: str = "BIST") -> str:
         """Assess ROE quality."""
         if market == "US":
@@ -1012,17 +1028,21 @@ class FinancialRatiosProvider:
             if total_liabilities is None or total_liabilities <= 0:
                 return {'error': 'Total Liabilities not found or invalid', 'z_score': 0}
 
-            # Extract income statement items
-            ebit = self._extract_field(income_result.get('tablo', []), 'EBIT')
+            # Extract income statement items. Altman's X3 and X5 are annual flows.
+            # Yahoo's US quarterly statements hold single quarters, so US uses the
+            # trailing twelve months; one quarter made Apple look distressed.
+            # (BIST statements keep their existing handling.)
+            extract_flow = self._extract_ttm if market == "US" else self._extract_field
+            ebit = extract_flow(income_result.get('tablo', []), 'EBIT')
             if ebit is None:
                 # Try Operating Income as proxy
-                ebit = self._extract_field(income_result.get('tablo', []), 'Operating Income')
+                ebit = extract_flow(income_result.get('tablo', []), 'Operating Income')
             if ebit is None:
                 ebit = 0
 
             total_revenue = None
             for field_name in ['Total Revenue', 'Operating Revenue']:
-                total_revenue = self._extract_field(income_result.get('tablo', []), field_name)
+                total_revenue = extract_flow(income_result.get('tablo', []), field_name)
                 if total_revenue is not None:
                     break
             if total_revenue is None:
@@ -1047,7 +1067,9 @@ class FinancialRatiosProvider:
 
             # Convert market cap from TRY to millions if needed (assuming it's in TRY)
             # Balance sheet items are in millions, market cap might be in full TRY
-            if market_cap > 1_000_000_000:  # If > 1B, it's probably in TRY not millions
+            # US statements from Yahoo are in dollars, like market cap: no conversion.
+            # Dividing here made MC/TL ~0 for every US company.
+            if market != "US" and market_cap > 1_000_000_000:  # If > 1B, it's probably in TRY not millions
                 market_cap = market_cap / 1_000_000  # Convert to millions
 
             # Calculate Z-Score components
@@ -1090,7 +1112,7 @@ class FinancialRatiosProvider:
             ]
 
             # Currency unit based on market
-            currency_unit = "Million USD" if market == "US" else "Milyon TL"
+            currency_unit = "USD" if market == "US" else "Milyon TL"
 
             return {
                 'z_score': round(z_score, 2),

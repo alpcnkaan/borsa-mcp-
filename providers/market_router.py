@@ -1979,6 +1979,11 @@ class MarketRouter:
                 custom_filters=custom_filters,
                 limit=limit
             )
+            # The provider catches its own failures and reports them in
+            # error_message; ignoring it turned every failed screen into an empty
+            # "successful" one.
+            if result and result.get("error_message"):
+                raise DataNotAvailableError(f"US screen failed: {result['error_message']}")
             if result and result.get("results"):
                 for s in result["results"]:
                     stocks.append({

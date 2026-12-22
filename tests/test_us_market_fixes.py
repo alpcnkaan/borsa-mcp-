@@ -250,3 +250,105 @@ def test_index_tool_accepts_caret_index_symbols(fake_yahoo):
 
     text = _run(call()).content[0].text
     assert "S&P 500" in text and "6000" in text
+
+
+# --- screener --------------------------------------------------------------------
+
+def test_us_custom_screen_defaults_to_equity(monkeypatch):
+    """The tool's security_type defaults to None; the provider rejected None, so every
+    custom-filter screen without an explicit security_type failed."""
+    import yfscreen
+
+    seen = {}
+
+    def fake_payload(security_type, query):
+        seen["security_type"] = security_type
+        return {}
+
+    monkeypatch.setattr(yfscreen, "create_query", lambda filters: filters)
+    monkeypatch.setattr(yfscreen, "create_payload", fake_payload)
+    monkeypatch.setattr(yfscreen, "get_data", lambda payload: pd.DataFrame(
+        [{"symbol": "MSFT", "longName": "Microsoft", "intradayMarketCap.raw": 3.4e12}]))
+
+    res = _run(MarketRouter().screen_securities(
+        MarketType.US, None, None, [["eq", ["sector", "Technology"]]], 10))
+    assert seen["security_type"] == "equity"
+    assert [s["symbol"] for s in res["stocks"]] == ["MSFT"]
+
+
+def test_us_screen_failure_is_an_error_not_an_empty_list(monkeypatch):
+    """A failed screen came back as zero results under successful_count: 1."""
+    import yfscreen
+
+    def boom(payload):
+        raise RuntimeError("Yahoo screener unavailable")
+
+    monkeypatch.setattr(yfscreen, "create_query", lambda filters: filters)
+    monkeypatch.setattr(yfscreen, "create_payload", lambda st, q: {})
+    monkeypatch.setattr(yfscreen, "get_data", boom)
+
+    with pytest.raises(Exception, match="Yahoo screener unavailable"):
+        _run(MarketRouter().screen_securities(MarketType.US, "large_cap", None, None, 10))
+
+
+def test_yahoo_screener_rejection_gets_a_readable_error(monkeypatch):
+    """yfscreen indexes result["finance"]["result"][0] without a check, so Yahoo's
+    401 'Invalid Crumb' surfaced as "'NoneType' object is not subscriptable"."""
+    import yfscreen
+
+    def rejected(payload):
+        result = {"finance": {"result": None, "error": {"code": "Unauthorized"}}}
+        return result["finance"]["result"][0]["quotes"]
+
+    monkeypatch.setattr(yfscreen, "create_query", lambda filters: filters)
+    monkeypatch.setattr(yfscreen, "create_payload", lambda st, q: {})
+    monkeypatch.setattr(yfscreen, "get_data", rejected)
+
+    with pytest.raises(Exception, match="Yahoo screener returned no result"):
+        _run(MarketRouter().screen_securities(MarketType.US, "large_cap", None, None, 10))
+
+
+# --- Altman Z-Score --------------------------------------------------------------
+
+def test_us_altman_z_uses_dollars_and_trailing_twelve_months():
+    """US statements are in dollars, but market cap was divided by 1e6 'to millions'
+    (MC/TL ~ 0), and EBIT and sales were one quarter. Apple scored 0.63, 'Distress
+    Zone - high bankruptcy risk'. Figures below are Apple's, as Yahoo served them."""
+    from types import SimpleNamespace
+    from providers.financial_ratios_provider import FinancialRatiosProvider
+
+    quarters = ["2026-09-30", "2026-06-30", "2026-03-31", "2025-12-31"]
+
+    def row(name, *values):
+        return {"Kalem": name, **dict(zip(quarters, values))}
+
+    class Data:
+        async def get_us_balance_sheet(self, ticker, period_type):
+            return {"tablo": [
+                row("Total Assets", 404.548e9, 330e9, 340e9, 360e9),
+                row("Working Capital", 3.942e9, 1e9, 1e9, 1e9),
+                row("Retained Earnings", 13.7e9, 5e9, 5e9, 5e9),
+                row("Total Liabilities Net Minority Interest", 292.455e9, 260e9, 270e9, 280e9),
+            ]}
+
+        async def get_us_income_statement(self, ticker, period_type):
+            return {"tablo": [
+                row("EBIT", 35.631e9, 32e9, 30e9, 45e9),
+                row("Total Revenue", 114.477e9, 94e9, 95e9, 124e9),
+            ]}
+
+        async def get_us_quick_info(self, ticker):
+            return {"bilgiler": SimpleNamespace(market_cap=4.98e12, shares_outstanding=None,
+                                                last_price=None, previous_close=None,
+                                                open_price=None)}
+
+    res = _run(FinancialRatiosProvider(Data()).calculate_altman_z_score("AAPL", market="US"))
+    ta, tl = 404.548e9, 292.455e9
+    ebit_ttm = 35.631e9 + 32e9 + 30e9 + 45e9
+    sales_ttm = 114.477e9 + 94e9 + 95e9 + 124e9
+    expected = (1.2 * 3.942e9 / ta + 1.4 * 13.7e9 / ta + 3.3 * ebit_ttm / ta
+                + 0.6 * 4.98e12 / tl + 1.0 * sales_ttm / ta)
+
+    assert res["mc_to_tl"] == pytest.approx(4.98e12 / tl, rel=1e-3)
+    assert res["z_score"] == pytest.approx(expected, abs=0.01)
+    assert res["z_score"] > 2.99  # Safe zone, not "distress"

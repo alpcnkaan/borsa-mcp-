@@ -492,6 +492,9 @@ class YFScreenProvider:
         """
         filter_description = None
         filters = None
+        # The MCP tool's security_type defaults to None, and an explicit None
+        # overrode this signature's "equity" default: custom screens always failed.
+        security_type = security_type or "equity"
 
         try:
             # Determine filters to use
@@ -538,7 +541,17 @@ class YFScreenProvider:
             def execute_screen():
                 query = yfs.create_query(filters)
                 payload = yfs.create_payload(security_type, query)
-                return yfs.get_data(payload)
+                try:
+                    return yfs.get_data(payload)
+                except (TypeError, KeyError, IndexError) as e:
+                    # yfscreen indexes result["finance"]["result"][0] unchecked, so
+                    # Yahoo refusing the request (401 "Invalid Crumb" after a
+                    # throttled session fetch, or a rate limit) shows up as a
+                    # subscript error. Say what it means.
+                    raise RuntimeError(
+                        "Yahoo screener returned no result: Yahoo rejected the "
+                        "session or hit a rate limit. Retry in a few minutes."
+                    ) from e
 
             data = await loop.run_in_executor(None, execute_screen)
 
