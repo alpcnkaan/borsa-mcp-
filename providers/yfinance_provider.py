@@ -5,7 +5,7 @@ fetching company info, financials, and historical data.
 """
 import yfinance as yf
 import logging
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 import pandas as pd
 import datetime
 import asyncio
@@ -636,8 +636,9 @@ class YahooFinanceProvider:
 
             ticker = self._get_ticker(ticker_kodu, market=market)
             
-            # Get historical data for calculations (6 months to have enough data for 200-day SMA)
-            hist = ticker.history(period="6mo")
+            # Two years of daily bars: SMA/EMA-200 need 200 bars and the 52-week range
+            # needs 252. Six months (~126 bars) left all three permanently null.
+            hist = ticker.history(period="2y")
             if hist.empty:
                 return {"error": f"Historical data not available for {ticker.ticker}"}
             
@@ -663,8 +664,9 @@ class YahooFinanceProvider:
             
             daily_high = hist['High'].iloc[-1]
             daily_low = hist['Low'].iloc[-1]
-            year_high = hist['High'].rolling(window=252).max().iloc[-1]
-            year_low = hist['Low'].rolling(window=252).min().iloc[-1]
+            last_year = hist.tail(252)
+            year_high = last_year['High'].max()
+            year_low = last_year['Low'].min()
             
             result["fiyat_analizi"] = {
                 "guncel_fiyat": float(current_price),
@@ -686,18 +688,33 @@ class YahooFinanceProvider:
             sma_50 = hist['Close'].rolling(window=50).mean().iloc[-1] if len(hist) >= 50 else None
             sma_200 = hist['Close'].rolling(window=200).mean().iloc[-1] if len(hist) >= 200 else None
             
-            # Exponential Moving Averages
-            ema_12 = hist['Close'].ewm(span=12).mean().iloc[-1] if len(hist) >= 12 else None
-            ema_26 = hist['Close'].ewm(span=26).mean().iloc[-1] if len(hist) >= 26 else None
-            
+            # Exponential Moving Averages (adjust=False: the recursive EMA charting
+            # platforms use, so the values can be checked against them)
+            def ema(span):
+                if len(hist) < span:
+                    return None
+                return hist['Close'].ewm(span=span, adjust=False).mean().iloc[-1]
+
+            ema_5, ema_10, ema_12, ema_20, ema_26, ema_50, ema_200 = (
+                ema(5), ema(10), ema(12), ema(20), ema(26), ema(50), ema(200)
+            )
+
+            def num(v):
+                return float(v) if v is not None and not pd.isna(v) else None
+
             result["hareketli_ortalamalar"] = {
                 "sma_5": float(sma_5) if sma_5 is not None and not pd.isna(sma_5) else None,
                 "sma_10": float(sma_10) if sma_10 is not None and not pd.isna(sma_10) else None,
                 "sma_20": float(sma_20) if sma_20 is not None and not pd.isna(sma_20) else None,
                 "sma_50": float(sma_50) if sma_50 is not None and not pd.isna(sma_50) else None,
                 "sma_200": float(sma_200) if sma_200 is not None and not pd.isna(sma_200) else None,
-                "ema_12": float(ema_12) if ema_12 is not None and not pd.isna(ema_12) else None,
-                "ema_26": float(ema_26) if ema_26 is not None and not pd.isna(ema_26) else None
+                "ema_5": num(ema_5),
+                "ema_10": num(ema_10),
+                "ema_12": num(ema_12),
+                "ema_20": num(ema_20),
+                "ema_26": num(ema_26),
+                "ema_50": num(ema_50),
+                "ema_200": num(ema_200)
             }
             
             # Technical Indicators
@@ -716,12 +733,18 @@ class YahooFinanceProvider:
             macd = None
             macd_signal = None
             macd_histogram = None
-            if ema_12 is not None and ema_26 is not None:
-                macd = ema_12 - ema_26
-                macd_signal_series = pd.Series([macd]).ewm(span=9).mean().iloc[-1] if not pd.isna(macd) else None
-                macd_signal = float(macd_signal_series) if macd_signal_series is not None else None
-                macd_histogram = float(macd - macd_signal) if macd_signal is not None else None
-                macd = float(macd)
+            if len(hist) >= 35:  # 26 bars for the slow EMA + 9 for the signal line
+                # The signal line is the 9-period EMA of the whole MACD series. It used to
+                # be the EMA of a one-element series, which is MACD itself: the histogram
+                # was always 0 and the MACD vote in the overall signal always bearish.
+                close = hist['Close']
+                macd_line = (close.ewm(span=12, adjust=False).mean()
+                             - close.ewm(span=26, adjust=False).mean())
+                signal_line = macd_line.ewm(span=9, adjust=False).mean()
+                macd = num(macd_line.iloc[-1])
+                macd_signal = num(signal_line.iloc[-1])
+                if macd is not None and macd_signal is not None:
+                    macd_histogram = macd - macd_signal
             
             # Bollinger Bands
             bollinger_upper = None
@@ -1896,6 +1919,97 @@ class YahooFinanceProvider:
             logger.exception(f"Error searching US indices for '{query}'")
             return {"query": query, "results": [], "result_count": 0, "error": str(e)}
 
+    def get_valuation_ratios(self, ticker_kodu: str, market: str = "US") -> Dict[str, Any]:
+        """Price and valuation multiples from Yahoo's quote summary (.info)."""
+        info = self._get_ticker(ticker_kodu, market=market).info or {}
+        return {
+            "current_price": info.get("currentPrice") or info.get("regularMarketPrice"),
+            "pe_ratio": info.get("trailingPE"),
+            "forward_pe": info.get("forwardPE"),
+            "peg_ratio": info.get("pegRatio") or info.get("trailingPegRatio"),
+            "pb_ratio": info.get("priceToBook"),
+            "ps_ratio": info.get("priceToSalesTrailing12Months"),
+            "ev_ebitda": info.get("enterpriseToEbitda"),
+            "ev_sales": info.get("enterpriseToRevenue"),
+        }
+
+    def get_us_industry_peers(self, ticker: str, max_peers: int = 10) -> Dict[str, Any]:
+        """Peers of a US stock: the largest companies in its Yahoo industry.
+
+        The target's industryKey names a Yahoo Industry whose top_companies are
+        ranked by market weight. Each peer's multiples come from its own .info,
+        fetched in parallel (5 at a time, to stay under Yahoo's rate limit).
+        Sector medians are taken over positive values only: a negative P/E means
+        losses, not cheapness, and one outlier would skew a mean.
+        """
+        import statistics
+        from concurrent.futures import ThreadPoolExecutor
+
+        target = ticker.upper().strip()
+        warnings: List[str] = []
+        target_info = yf.Ticker(target).info or {}
+        industry_key = target_info.get("industryKey")
+
+        peer_symbols: List[str] = []
+        if industry_key:
+            try:
+                top = yf.Industry(industry_key).top_companies
+                if top is not None and not top.empty:
+                    peer_symbols = [s for s in top.index if s and s.upper() != target][:max_peers]
+            except Exception as e:
+                logger.warning(f"Industry peers unavailable for {target} ({industry_key}): {e}")
+        if not peer_symbols:
+            warnings.append(
+                f"No industry peer list available for {target}"
+                + (f" (industry '{industry_key}')" if industry_key else "")
+                + "; only the target is shown."
+            )
+
+        def metrics(symbol: str, info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            if info is None:
+                try:
+                    info = yf.Ticker(symbol).info or {}
+                except Exception as e:
+                    logger.warning(f"Peer {symbol} info failed: {e}")
+                    info = {}
+            return {
+                "symbol": symbol,
+                "name": info.get("shortName") or info.get("longName") or symbol,
+                "market_cap": info.get("marketCap"),
+                "pe_ratio": info.get("trailingPE"),
+                "forward_pe": info.get("forwardPE"),
+                "pb_ratio": info.get("priceToBook"),
+                "ps_ratio": info.get("priceToSalesTrailing12Months"),
+                "ev_ebitda": info.get("enterpriseToEbitda"),
+                "roe": info.get("returnOnEquity"),
+                "profit_margin": info.get("profitMargins"),
+                "dividend_yield": info.get("dividendYield"),
+                "is_target": symbol == target,
+            }
+
+        rows = [metrics(target, target_info)]
+        if peer_symbols:
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                rows.extend(pool.map(metrics, peer_symbols))
+        rows.sort(key=lambda r: r.get("market_cap") or 0, reverse=True)
+
+        def median_positive(key: str) -> Optional[float]:
+            vals = [r[key] for r in rows if isinstance(r.get(key), (int, float)) and r[key] > 0]
+            return round(statistics.median(vals), 2) if vals else None
+
+        return {
+            "ticker": target,
+            "sector": target_info.get("sector"),
+            "industry": target_info.get("industry"),
+            "industry_key": industry_key,
+            "peers": rows,
+            "sector_median_pe": median_positive("pe_ratio"),
+            "sector_median_pb": median_positive("pb_ratio"),
+            "sector_median_ps": median_positive("ps_ratio"),
+            "sector_median_ev_ebitda": median_positive("ev_ebitda"),
+            "warnings": warnings,
+        }
+
     def get_us_index_info(self, index_ticker: str) -> Dict[str, Any]:
         """
         Get information and current data for a US index.
@@ -1916,12 +2030,9 @@ class YahooFinanceProvider:
                     index_ticker = f"^{index_ticker}"
 
             # Get static info
-            static_info = self.US_INDICES.get(index_ticker, {
-                "name": index_ticker,
-                "description": "Unknown index",
-                "category": "Unknown",
-                "approx_count": 0
-            })
+            # Tickers outside the static table (SPY, QQQ, sector ETFs) take Yahoo's own
+            # name; the old default named them after their ticker.
+            static_info = self.US_INDICES.get(index_ticker, {})
 
             # Get live data from Yahoo Finance
             ticker = yf.Ticker(index_ticker)
@@ -1951,10 +2062,10 @@ class YahooFinanceProvider:
 
             return {
                 "ticker": index_ticker,
-                "name": static_info.get("name", info.get("shortName", index_ticker)),
-                "description": static_info.get("description", ""),
-                "category": static_info.get("category", "Unknown"),
-                "approx_companies": static_info.get("approx_count", 0),
+                "name": static_info.get("name") or info.get("longName") or info.get("shortName") or index_ticker,
+                "description": static_info.get("description"),
+                "category": static_info.get("category"),
+                "approx_companies": static_info.get("approx_count"),
                 "current_price": float(current_price) if current_price else None,
                 "previous_close": float(prev_close) if prev_close else None,
                 "change_percent": float(((current_price - prev_close) / prev_close) * 100) if current_price and prev_close else None,

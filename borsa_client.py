@@ -1011,9 +1011,9 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
             shares_outstanding, moat_strength
         )
 
-    async def calculate_buffett_value_analysis(self, ticker_kodu: str) -> Dict[str, Any]:
+    async def calculate_buffett_value_analysis(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
         """Calculate complete Buffett value analysis (4 metrics: OE, OE Yield, DCF, Safety Margin)."""
-        return await self.buffett_provider.calculate_buffett_value_analysis(ticker_kodu)
+        return await self.buffett_provider.calculate_buffett_value_analysis(ticker_kodu, market=market)
 
     # --- Financial Ratios Methods ---
     async def calculate_roe(self, ticker_kodu: str) -> Dict[str, Any]:
@@ -1048,13 +1048,13 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
         """Calculate comprehensive financial analysis (11 metrics in 4 categories)."""
         return await self.financial_ratios_provider.calculate_comprehensive_analysis(ticker_kodu)
 
-    async def calculate_core_financial_health(self, ticker_kodu: str) -> Dict[str, Any]:
+    async def calculate_core_financial_health(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
         """Calculate Core Financial Health Analysis (5 metrics in 1 call)."""
-        return await self.financial_ratios_provider.calculate_core_financial_health(ticker_kodu)
+        return await self.financial_ratios_provider.calculate_core_financial_health(ticker_kodu, market=market)
 
-    async def calculate_advanced_metrics(self, ticker_kodu: str) -> Dict[str, Any]:
+    async def calculate_advanced_metrics(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
         """Calculate Advanced Financial Metrics (2 metrics in 1 call)."""
-        return await self.financial_ratios_provider.calculate_advanced_metrics(ticker_kodu)
+        return await self.financial_ratios_provider.calculate_advanced_metrics(ticker_kodu, market=market)
 
     # ============================================================================
     # MULTI-TICKER DELEGATION METHODS (Phase 1: BIST via borsapy)
@@ -1278,6 +1278,13 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
             return {"error_message": result.get("error")}
         return result
 
+    async def get_us_valuation_ratios(self, ticker: str) -> Dict[str, Any]:
+        """Valuation multiples for a US stock from Yahoo's quote summary."""
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(
+            None, lambda: self.yfinance_provider.get_valuation_ratios(ticker, market="US")
+        )
+
     async def get_us_quick_info(self, ticker: str) -> Dict[str, Any]:
         """Get US stock quick info with key metrics."""
         result = await self.yfinance_provider.get_hizli_bilgi(ticker, market="US")
@@ -1373,47 +1380,93 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
         return result
 
     async def get_us_technical_analysis(self, ticker: str) -> Dict[str, Any]:
-        """Get US stock technical analysis with indicators."""
+        """Get US stock technical analysis with indicators.
+
+        Translates the yfinance provider's Turkish keys into the English keys the
+        router reads. The provider and router used to spell several fields
+        differently (bollinger_ust / bollinger_upper / bb_upper), so those fields
+        were silently dropped for US stocks.
+        """
         result = self.yfinance_provider.get_teknik_analiz(ticker, market="US")
         if "error" in result:
             return {"error_message": result.get("error"), "ticker": ticker}
 
-        # Map Turkish field names to English for model compatibility
-        fiyat = result.get("fiyat_analizi", {})
-        trend = result.get("trend_analizi", {})
-        teknik = result.get("teknik_indiktorler", {})
-        hareketli = result.get("hareketli_ortalamalar", {})
+        fiyat = result.get("fiyat_analizi") or {}
+        trend = result.get("trend_analizi") or {}
+        teknik = result.get("teknik_indiktorler") or {}
+        hareketli = result.get("hareketli_ortalamalar") or {}
+        hacim = result.get("hacim_analizi") or {}
 
-        # Build indicators dict
-        indicators = {
-            "rsi_14": teknik.get("rsi_14"),
-            "macd": teknik.get("macd"),
-            "macd_signal": teknik.get("macd_signal"),
-            "macd_histogram": teknik.get("macd_histogram"),
-            "sma_20": hareketli.get("sma_20"),
-            "sma_50": hareketli.get("sma_50"),
-            "sma_200": hareketli.get("sma_200"),
-            "ema_12": hareketli.get("ema_12"),
-            "ema_26": hareketli.get("ema_26"),
-            "bollinger_upper": teknik.get("bollinger_ust"),
-            "bollinger_middle": teknik.get("bollinger_orta"),
-            "bollinger_lower": teknik.get("bollinger_alt"),
-        }
-
-        # Determine overall trend from Turkish trend analysis
         trend_map = {"yukselis": "bullish", "dusulis": "bearish", "yatay": "neutral"}
-        overall_trend = trend_map.get(trend.get("orta_vadeli_trend"), "neutral")
+        position_map = {"ustunde": "above", "altinda": "below"}
+        signal_map = {"guclu_al": "strong_buy", "al": "buy", "notr": "neutral",
+                      "sat": "sell", "guclu_sat": "strong_sell"}
+        volume_map = {"yuksek": "high", "dusuk": "low", "normal": "normal"}
 
-        mapped_result = {
+        rsi = teknik.get("rsi_14")
+        rsi_signal = None
+        if rsi is not None:
+            rsi_signal = "overbought" if rsi > 70 else "oversold" if rsi < 30 else "neutral"
+
+        macd, macd_signal = teknik.get("macd"), teknik.get("macd_signal")
+        macd_cross = None
+        if macd is not None and macd_signal is not None:
+            macd_cross = "bullish" if macd > macd_signal else "bearish"
+
+        price = fiyat.get("guncel_fiyat")
+        bb_upper, bb_lower = teknik.get("bollinger_upper"), teknik.get("bollinger_lower")
+        bb_position = None
+        if price is not None and bb_upper is not None and bb_lower is not None:
+            bb_position = ("above_upper" if price > bb_upper
+                           else "below_lower" if price < bb_lower else "inside")
+
+        return {
             "ticker": ticker,
             "analysis_date": result.get("analiz_tarihi"),
-            "current_price": fiyat.get("guncel_fiyat"),
-            "indicators": indicators,
-            "trend": overall_trend,
-            "signal": result.get("al_sat_sinyali"),
-            "signal_explanation": result.get("sinyal_aciklamasi"),
+            "current_price": price,
+            "price": {
+                "previous_close": fiyat.get("onceki_kapanis"),
+                "change_percent": fiyat.get("degisim_yuzdesi"),
+                "fifty_two_week_high": fiyat.get("yillik_yuksek"),
+                "fifty_two_week_low": fiyat.get("yillik_dusuk"),
+                "pct_from_52w_high": fiyat.get("yillik_yuksek_uzaklik"),
+                "pct_from_52w_low": fiyat.get("yillik_dusuk_uzaklik"),
+            },
+            "moving_averages": {k: hareketli.get(k) for k in (
+                "sma_5", "sma_10", "sma_20", "sma_50", "sma_200",
+                "ema_5", "ema_10", "ema_12", "ema_20", "ema_26", "ema_50", "ema_200")},
+            "indicators": {
+                "rsi_14": rsi,
+                "macd": macd,
+                "macd_signal": macd_signal,
+                "macd_histogram": teknik.get("macd_histogram"),
+                "bb_upper": bb_upper,
+                "bb_middle": teknik.get("bollinger_middle"),
+                "bb_lower": bb_lower,
+                "stochastic_k": teknik.get("stochastic_k"),
+                "stochastic_d": teknik.get("stochastic_d"),
+            },
+            "signals": {
+                "trend": trend_map.get(trend.get("orta_vadeli_trend"), "neutral"),
+                "short_term_trend": trend_map.get(trend.get("kisa_vadeli_trend"), "neutral"),
+                "long_term_trend": trend_map.get(trend.get("uzun_vadeli_trend"), "neutral"),
+                "price_vs_sma50": position_map.get(trend.get("sma50_durumu")),
+                "price_vs_sma200": position_map.get(trend.get("sma200_durumu")),
+                "golden_cross": trend.get("golden_cross"),
+                "death_cross": trend.get("death_cross"),
+                "rsi_signal": rsi_signal,
+                "macd_signal": macd_cross,
+                "bb_signal": bb_position,
+                "overall_signal": signal_map.get(result.get("al_sat_sinyali")),
+            },
+            "volume_analysis": {
+                "volume": hacim.get("gunluk_hacim"),
+                "avg_volume_10d": hacim.get("ortalama_hacim_10gun"),
+                "avg_volume_30d": hacim.get("ortalama_hacim_30gun"),
+                "volume_ratio": hacim.get("hacim_orani"),
+                "volume_trend": volume_map.get(hacim.get("hacim_trendi")),
+            },
         }
-        return mapped_result
 
     async def get_us_pivot_points(self, ticker: str) -> Dict[str, Any]:
         """Get US stock pivot points (support/resistance levels)."""
@@ -1889,6 +1942,13 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
             return {"error_message": result.get('error'), **result}
 
         return result
+
+    async def get_us_industry_peers(self, ticker: str, max_peers: int = 10) -> Dict[str, Any]:
+        """Industry peers and sector medians for one US stock (blocking yfinance, run off-loop)."""
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(
+            None, lambda: self.yfinance_provider.get_us_industry_peers(ticker, max_peers)
+        )
 
     async def search_us_indices(self, query: str) -> Dict[str, Any]:
         """

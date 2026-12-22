@@ -1692,8 +1692,8 @@ async def screen_funds(
 )
 async def get_index_data(
     code: Annotated[str, Field(
-        description="Index code (e.g., XU100, XU030, XBANK, SPY, QQQ)",
-        pattern=r"^[A-Za-z0-9.\-]{1,20}$",
+        description="Index code. BIST: XU100, XU030, XBANK. US: ^GSPC, ^DJI, ^IXIC, ^NDX, ^RUT, or an ETF such as SPY, QQQ",
+        pattern=r"^\^?[A-Za-z0-9.\-]{1,20}$",
         examples=["XU100", "XU030", "XBANK", "SPY"]
     )],
     market: Annotated[StockMarketLiteral, Field(

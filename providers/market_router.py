@@ -903,6 +903,7 @@ class MarketRouter:
         signals = None
         current_price = None
         volume_analysis = None
+        price_summary = None
 
         if market == MarketType.BIST:
             source = "yfinance"
@@ -948,46 +949,17 @@ class MarketRouter:
         elif market == MarketType.US:
             source = "yfinance"
             result = await self._client.get_us_technical_analysis(symbol)
+            if result and result.get("error_message"):
+                raise DataNotAvailableError(
+                    f"No technical analysis for '{symbol}': {result['error_message']}"
+                )
             if result and result.get("indicators"):
-                ind = result["indicators"]
                 current_price = result.get("current_price")
-                moving_averages = {
-                    "sma_5": ind.get("sma_5"),
-                    "sma_10": ind.get("sma_10"),
-                    "sma_20": ind.get("sma_20"),
-                    "sma_50": ind.get("sma_50"),
-                    "sma_200": ind.get("sma_200"),
-                    "ema_5": ind.get("ema_5"),
-                    "ema_10": ind.get("ema_10"),
-                    "ema_20": ind.get("ema_20"),
-                    "ema_50": ind.get("ema_50"),
-                    "ema_200": ind.get("ema_200")
-                }
-                indicators = {
-                    "rsi_14": ind.get("rsi_14"),
-                    "macd": ind.get("macd"),
-                    "macd_signal": ind.get("macd_signal"),
-                    "macd_histogram": ind.get("macd_histogram"),
-                    "bb_upper": ind.get("bb_upper"),
-                    "bb_middle": ind.get("bb_middle"),
-                    "bb_lower": ind.get("bb_lower")
-                }
-                if result.get("trend"):
-                    t = result["trend"]
-                    if isinstance(t, str):
-                        signals = {
-                            "trend": t,
-                            "rsi_signal": None,
-                            "macd_signal": None,
-                            "bb_signal": None
-                        }
-                    else:
-                        signals = {
-                            "trend": t.get("overall_trend"),
-                            "rsi_signal": t.get("rsi_signal"),
-                            "macd_signal": t.get("macd_signal"),
-                            "bb_signal": t.get("bollinger_position")
-                        }
+                moving_averages = result.get("moving_averages")
+                indicators = result["indicators"]
+                signals = result.get("signals")
+                volume_analysis = result.get("volume_analysis")
+                price_summary = result.get("price")
 
         elif market == MarketType.CRYPTO_TR:
             source = "btcturk"
@@ -1059,6 +1031,7 @@ class MarketRouter:
             "symbol": symbol.upper(),
             "timeframe": timeframe,
             "current_price": current_price,
+            "price": price_summary,
             "moving_averages": moving_averages,
             "indicators": indicators,
             "signals": signals,
@@ -1710,9 +1683,29 @@ class MarketRouter:
                 except Exception as e:
                     ratio_warnings.append(f"Valuation ratios error: {str(e)}")
 
+        elif market == MarketType.US:
+            source = "yfinance"
+            if ratio_set in [RatioSetType.VALUATION, RatioSetType.COMPREHENSIVE]:
+                try:
+                    v = await self._client.get_us_valuation_ratios(symbol)
+                    current_price = v.pop("current_price", None)
+                    valuation = v
+                except Exception as e:
+                    ratio_warnings.append(f"Valuation ratios error: {str(e)}")
+
+        # Buffett, core-health and advanced sets used to run for BIST only: a US
+        # request for them answered with P/E and P/B and no word about the rest.
+        # The providers already carry US logic (US Treasury yield and 2.5% target
+        # inflation in the DCF, US thresholds in the assessments) behind market="US".
+        if market in (MarketType.BIST, MarketType.US):
+            if market == MarketType.BIST:
+                calc_ticker, calc_market = ticker, "BIST"
+            else:
+                calc_ticker, calc_market = symbol.upper().strip(), "US"
+
             if ratio_set in [RatioSetType.BUFFETT, RatioSetType.COMPREHENSIVE]:
                 try:
-                    result = await self._client.calculate_buffett_value_analysis(ticker)
+                    result = await self._client.calculate_buffett_value_analysis(calc_ticker, market=calc_market)
                     if result:
                         oe_data = result.get("owner_earnings") or {}
                         oe_yield_data = result.get("oe_yield") or {}
@@ -1738,7 +1731,7 @@ class MarketRouter:
 
             if ratio_set in [RatioSetType.CORE_HEALTH, RatioSetType.COMPREHENSIVE]:
                 try:
-                    result = await self._client.calculate_core_financial_health(ticker)
+                    result = await self._client.calculate_core_financial_health(calc_ticker, market=calc_market)
                     if result:
                         roe_data = result.get("roe") or {}
                         roic_data = result.get("roic") or {}
@@ -1771,7 +1764,7 @@ class MarketRouter:
 
             if ratio_set in [RatioSetType.ADVANCED, RatioSetType.COMPREHENSIVE]:
                 try:
-                    result = await self._client.calculate_advanced_metrics(ticker)
+                    result = await self._client.calculate_advanced_metrics(calc_ticker, market=calc_market)
                     if result:
                         advanced = {
                             "altman_z_score": result.get("altman_z_score"),
@@ -1782,18 +1775,6 @@ class MarketRouter:
                         }
                 except Exception as e:
                     ratio_warnings.append(f"Advanced metrics error: {str(e)}")
-
-        elif market == MarketType.US:
-            source = "yfinance"
-            result = await self._client.get_us_quick_info(symbol)
-            if result and result.get("bilgiler"):
-                b = result["bilgiler"]
-                current_price = getattr(b, 'last_price', None)
-                valuation = {
-                    "pe_ratio": getattr(b, 'pe_ratio', None),
-                    "pb_ratio": getattr(b, 'price_to_book', None),
-                    "ps_ratio": None
-                }
 
         return {
             "metadata": self._create_metadata(market, symbol, source, warnings=ratio_warnings),
@@ -2911,17 +2892,38 @@ class MarketRouter:
         elif market == MarketType.US:
             source = "yfinance"
             result = await self._client.get_us_index_info(code)
-            if result and result.get("index"):
-                idx = result["index"]
+            if result and result.get("error_message"):
+                raise DataNotAvailableError(
+                    f"No index data for '{code}': {result['error_message']}"
+                )
+            # The provider returns flat keys. This used to read result["index"], which
+            # never exists, so every US index answered with an empty body.
+            if result and result.get("current_price") is not None:
+                value = result.get("current_price")
+                prev = result.get("previous_close")
                 index_info = {
-                    "code": idx.get("symbol"),
-                    "name": idx.get("name"),
+                    "code": code,
+                    "yahoo_symbol": result.get("ticker") if result.get("ticker") != code else None,
+                    "name": result.get("name"),
                     "market": "us",
-                    "value": idx.get("value"),
-                    "change": idx.get("change"),
-                    "change_percent": idx.get("change_percent"),
-                    "components_count": idx.get("components_count")
+                    "category": result.get("category"),
+                    "value": value,
+                    "previous_close": prev,
+                    "change": round(value - prev, 4) if prev is not None else None,
+                    "change_percent": result.get("change_percent"),
+                    "day_high": result.get("day_high"),
+                    "day_low": result.get("day_low"),
+                    "fifty_two_week_high": result.get("fifty_two_week_high"),
+                    "fifty_two_week_low": result.get("fifty_two_week_low"),
+                    "ytd_return": result.get("ytd_return"),
+                    "one_year_return": result.get("yearly_return"),
+                    "components_count": result.get("approx_companies"),
                 }
+                if include_components:
+                    warnings.append(
+                        "Component lists are available for BIST indices only; "
+                        "use screen_securities to list US constituents."
+                    )
 
         result = {
             "metadata": self._create_metadata(market, code, source),
@@ -3033,6 +3035,8 @@ class MarketRouter:
         peers = []
         avg_pe = None
         avg_pb = None
+        warnings: List[str] = []
+        extra: Dict[str, Any] = {}
 
         if market == MarketType.BIST:
             source = "borsapy"
@@ -3069,24 +3073,19 @@ class MarketRouter:
             avg_pb = round(statistics.median(pbs), 2) if pbs else None
 
         elif market == MarketType.US:
-            result = await self._client.get_us_sector_comparison([symbol])
-            if result:
-                sector = result.get("sector")
-                industry = result.get("industry")
-                avg_pe = result.get("sector_avg_pe")
-                avg_pb = result.get("sector_avg_pb")
-                if result.get("peers"):
-                    for p in result["peers"]:
-                        peers.append({
-                            "symbol": p.get("symbol"),
-                            "name": p.get("name"),
-                            "market_cap": p.get("market_cap"),
-                            "pe_ratio": p.get("pe_ratio"),
-                            "pb_ratio": p.get("pb_ratio"),
-                            "roe": p.get("roe"),
-                            "dividend_yield": p.get("dividend_yield"),
-                            "change_percent": p.get("change_percent")
-                        })
+            # This passed [symbol] alone to a multi-stock helper and read keys
+            # ("peers", "sector_avg_pe") that helper never wrote: no sector, no peers.
+            result = await self._client.get_us_industry_peers(symbol)
+            sector = result.get("sector")
+            industry = result.get("industry")
+            avg_pe = result.get("sector_median_pe")
+            avg_pb = result.get("sector_median_pb")
+            peers = result.get("peers") or []
+            warnings.extend(result.get("warnings") or [])
+            extra = {
+                "sector_median_ps": result.get("sector_median_ps"),
+                "sector_median_ev_ebitda": result.get("sector_median_ev_ebitda"),
+            }
 
         return {
             "metadata": self._create_metadata(market, symbol, source),
@@ -3095,7 +3094,9 @@ class MarketRouter:
             "industry": industry,
             "sector_median_pe": avg_pe,
             "sector_median_pb": avg_pb,
-            "peers": peers
+            **extra,
+            "peers": peers,
+            "warnings": warnings,
         }
 
 
